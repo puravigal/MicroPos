@@ -12,6 +12,14 @@ import pg from "pg";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { calculateLedger, decimalToUnits, normalizePositiveAmount, unitsToDecimal } from "./ledger.js";
+import { recordSupplierPayment, samePaymentRequest } from "./supplier-payment.js";
+import { recordCustomerPayment, sameCustomerPaymentRequest } from "./customer-payment.js";
+import { hasCustomerFinancePermission } from "./ledger-permissions.js";
+import { normalizeBusinessMode, canChangeBusinessMode, validateBusinessModePayload, updateOrganizationBusinessMode } from "./business-mode.js";
+import { createRestaurantRouter } from "./restaurant.js";
+import { RESTAURANT_STAFF_PERMISSIONS, validateRestaurantStaffPermissions, updateRestaurantStaffPermissions } from "./staff-permissions.js";
+import { executeSaleTransaction } from "./sale.js";
 
 const { Pool } = pg;
 const __filename = fileURLToPath(import.meta.url);
@@ -141,6 +149,10 @@ function roles(){
     return fail(res,403,"FORBIDDEN","You do not have permission for this action.");
   };
 }
+function customerFinancePermission(req,res,next){
+  if(hasCustomerFinancePermission(req.user))return next();
+  return fail(res,403,"FORBIDDEN","You need the customers or finance permission to access customer financial records.");
+}
 let teamPermissionsReady;
 function ensureTeamPermissionsColumn(){
   if(!pool)return Promise.reject(Object.assign(new Error("Database not configured"),{code:"DATABASE_NOT_CONFIGURED"}));
@@ -188,6 +200,13 @@ function requireDb(res){
   if(!pool){ fail(res,503,"DATABASE_NOT_CONFIGURED","Database is not configured."); return false; }
   return true;
 }
+
+app.use("/api/restaurant", createRestaurantRouter({
+  pool, auth, fail, ok,
+  executeSale: executeSaleTransaction,
+  saleHelpers: { storeFor, nextNumber, audit, sbSafe },
+  ensureSaleSchema: ensureGstColumn
+}));
 
 const signupSchema=z.object({
   email:z.string().email().max(320),
@@ -245,6 +264,32 @@ const purchaseSchema=z.object({
   payment_amount:money.optional(),
   items:z.array(z.object({product_id:uuid,quantity:positive,unit_cost:money,tax_rate:z.coerce.number().finite().nonnegative().default(0)})).min(1).max(500),
   idempotency_key:z.string().min(8).max(200).optional()
+});
+const supplierPaymentAmount=z.union([
+  z.string().regex(/^\d{1,15}(?:\.\d{1,4})?$/).refine(function(value){return /[1-9]/.test(value);}),
+  z.number().finite().positive().refine(function(value){return Number.isSafeInteger(value*10000);})
+]).transform(normalizePositiveAmount);
+const supplierPaymentSchema=z.object({
+  purchase_id:uuid.optional().nullable(),
+  amount:supplierPaymentAmount,
+  payment_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(function(value){
+    const date=new Date(value+"T00:00:00.000Z");
+    return !Number.isNaN(date.getTime())&&date.toISOString().slice(0,10)===value;
+  }).optional(),
+  method:z.enum(["cash","upi","card","bank","other"]).default("cash"),
+  reference:z.string().max(200).optional().nullable(),
+  idempotency_key:z.string().min(8).max(200)
+});
+const customerPaymentSchema=z.object({
+  invoice_id:uuid.optional().nullable(),
+  amount:supplierPaymentAmount,
+  payment_date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(function(value){
+    const date=new Date(value+"T00:00:00.000Z");
+    return !Number.isNaN(date.getTime())&&date.toISOString().slice(0,10)===value;
+  }).optional(),
+  method:z.enum(["cash","upi","card","bank","other"]).default("cash"),
+  reference:z.string().max(200).optional().nullable(),
+  idempotency_key:z.string().min(8).max(200)
 });
 const returnSchema=z.object({
   store_id:uuid.optional(),
@@ -343,13 +388,13 @@ app.post("/api/auth/sso/exchange",authLimiter,async function(req,res){
       }
       if(!user.is_active)throw Object.assign(new Error("POS account is disabled"),{code:"POS_ACCOUNT_DISABLED"});
       let membership=(await client.query(
-        "select ou.organization_id,ou.role,ou.permissions,o.name organization_name,o.country_code,o.currency_code,o.timezone,o.locale from organization_users ou join organizations o on o.id=ou.organization_id where ou.user_id=$1 order by case when ou.role='owner' then 0 else 1 end,ou.created_at limit 1",
+        "select ou.organization_id,ou.role,ou.permissions,o.name organization_name,o.country_code,o.currency_code,o.timezone,o.locale,o.business_mode from organization_users ou join organizations o on o.id=ou.organization_id where ou.user_id=$1 order by case when ou.role='owner' then 0 else 1 end,ou.created_at limit 1",
         [user.id]
       )).rows[0];
       if(!membership){
         const businessName=(displayName+"'s Business").slice(0,200);
         const org=(await client.query(
-          "insert into organizations(name,country_code,currency_code,timezone,locale) values($1,'IN','INR','Asia/Kolkata','en-IN') returning id,name,country_code,currency_code,timezone,locale",
+          "insert into organizations(name,country_code,currency_code,timezone,locale) values($1,'IN','INR','Asia/Kolkata','en-IN') returning id,name,country_code,currency_code,timezone,locale,business_mode",
           [businessName]
         )).rows[0];
         await client.query("insert into organization_users(organization_id,user_id,role,permissions) values($1,$2,'owner',$3)",[
@@ -361,14 +406,14 @@ app.post("/api/auth/sso/exchange",authLimiter,async function(req,res){
           "insert into tax_profiles(organization_id,name,country_code,rate,components,is_zero_rated,is_exempt) values($1,'Standard Tax','IN',0,$2,false,false)",
           [org.id,JSON.stringify([])]
         );
-        membership={organization_id:org.id,role:"owner",permissions:["billing","customers","inventory","products","purchases","suppliers","reports","returns","settings"],organization_name:org.name,country_code:org.country_code,currency_code:org.currency_code,timezone:org.timezone,locale:org.locale};
+        membership={organization_id:org.id,role:"owner",permissions:["billing","customers","inventory","products","purchases","suppliers","reports","returns","settings"],organization_name:org.name,country_code:org.country_code,currency_code:org.currency_code,timezone:org.timezone,locale:org.locale,business_mode:org.business_mode};
       }
       const role=membership.role||"owner";
       const session=await issueSession(client,user,membership.organization_id,role);
       return {
         user:{id:user.id,email:user.email,display_name:user.display_name},
         organization_id:membership.organization_id,
-        organization:{name:membership.organization_name,country_code:membership.country_code,currency_code:membership.currency_code,timezone:membership.timezone,locale:membership.locale},
+        organization:{name:membership.organization_name,country_code:membership.country_code,currency_code:membership.currency_code,timezone:membership.timezone,locale:membership.locale,business_mode:normalizeBusinessMode(membership.business_mode)},
         role:role,
         permissions:Array.isArray(membership.permissions)?membership.permissions:["billing","customers","inventory"],
         session:session
@@ -519,9 +564,9 @@ app.post("/api/auth/logout",auth,async function(req,res){
 app.get("/api/me",auth,async function(req,res){
   if(!requireDb(res)) return;
   await ensureTeamPermissionsColumn();
-  const q=await pool.query("select u.id,u.email,u.display_name,ou.organization_id,ou.role,ou.permissions,o.name organization_name,o.country_code,o.currency_code,o.timezone,o.locale from users u join organization_users ou on ou.user_id=u.id join organizations o on o.id=ou.organization_id where u.id=$1 and o.id=$2",[req.user.sub,req.user.orgId]);
+  const q=await pool.query("select u.id,u.email,u.display_name,ou.organization_id,ou.role,ou.permissions,o.name organization_name,o.country_code,o.currency_code,o.timezone,o.locale,o.business_mode from users u join organization_users ou on ou.user_id=u.id join organizations o on o.id=ou.organization_id where u.id=$1 and o.id=$2",[req.user.sub,req.user.orgId]);
   if(!q.rowCount) return fail(res,404,"NOT_FOUND","Account not found.");
-  return ok(res,q.rows[0]);
+  return ok(res,{...q.rows[0],business_mode:normalizeBusinessMode(q.rows[0].business_mode)});
 });
 app.get("/api/auth/status",auth,async function(req,res){
   if(!requireDb(res))return;
@@ -609,6 +654,119 @@ app.get("/api/suppliers",auth,roles("owner"),async function(req,res){
   return ok(res,{items:r.rows});
 });
 
+app.get("/api/customers/:id/ledger",auth,customerFinancePermission,async function(req,res){
+ if(!requireDb(res))return;
+ const customerId=uuid.safeParse(req.params.id);
+ if(!customerId.success)return fail(res,400,"VALIDATION_ERROR","Invalid customer ID.");
+ const result=await pool.query(
+ "select transaction_date,sort_order,created_at,transaction_id,transaction_type,description,debit,credit,reference_type,reference_id,reference_number,method,reference from ("
+ +"select c.created_at::date transaction_date,0 sort_order,c.created_at,c.id transaction_id,'opening_balance' transaction_type,'Opening balance' description,greatest(c.opening_balance,0) debit,greatest(-c.opening_balance,0) credit,'customer' reference_type,c.id reference_id,null::text reference_number,null::text method,null::text reference from customers c where c.id=$2 and c.organization_id=$1 "
+ +"union all select i.created_at::date,1,i.created_at,i.id,'invoice','Invoice',i.grand_total,0::numeric,'invoice',i.id,i.invoice_number,null::text,null::text from invoices i where i.organization_id=$1 and i.customer_id=$2 and i.status in ('issued','partially_paid','paid','refunded') "
+ +"union all select p.created_at::date,2,p.created_at,p.id,'payment','Payment',0::numeric,p.amount,'invoice',i.id,i.invoice_number,p.method,p.reference from payments p join invoices i on i.id=p.invoice_id and i.organization_id=p.organization_id where p.organization_id=$1 and i.customer_id=$2 and p.status='paid' and i.status in ('issued','partially_paid','paid','refunded') "
+ +"union all select cp.payment_date,3,cp.created_at,cp.id,'customer_payment','Customer payment',0::numeric,cp.amount,case when i.id is null then 'customer_payment' else 'invoice' end,coalesce(i.id,cp.id),coalesce(i.invoice_number,cp.reference),cp.method,cp.reference from customer_payments cp left join invoices i on i.id=cp.invoice_id and i.organization_id=cp.organization_id and i.customer_id=cp.customer_id where cp.organization_id=$1 and cp.customer_id=$2 and (cp.invoice_id is null or i.status in ('issued','partially_paid','paid','refunded')) "
+ +"union all select r.created_at::date,4,r.created_at,r.id,'sales_return','Sales return/refund',0::numeric,r.total,'return',r.id,r.return_number,null::text,r.reason from returns r join invoices i on i.id=r.invoice_id and i.organization_id=r.organization_id where r.organization_id=$1 and r.customer_id=$2 and r.status='completed' and i.status in ('issued','partially_paid','paid','refunded') "
+ +"union all select rt.created_at::date,5,rt.created_at,rt.id,'refund','Refund',rt.amount,0::numeric,'return',r.id,r.return_number,rt.method,rt.reference from refund_transactions rt join returns r on r.id=rt.return_id and r.organization_id=rt.organization_id join invoices i on i.id=r.invoice_id and i.organization_id=r.organization_id where rt.organization_id=$1 and r.customer_id=$2 and r.status='completed' and rt.status='completed' and i.status in ('issued','partially_paid','paid','refunded')"
+ +") ledger_entries order by transaction_date,sort_order,created_at,transaction_id",
+ [req.user.orgId,req.params.id]);
+ if(!result.rowCount)return fail(res,404,"NOT_FOUND","Customer not found.");
+ const transactions=calculateLedger(result.rows);
+ const opening=transactions.find(function(t){return t.transaction_type==="opening_balance";});
+ return ok(res,{customer_id:req.params.id,opening_balance:unitsToDecimal(decimalToUnits(opening.debit)-decimalToUnits(opening.credit)),outstanding_balance:transactions[transactions.length-1].running_balance,transactions});
+});
+
+app.post("/api/customers/:id/payments",auth,customerFinancePermission,async function(req,res){
+ if(!requireDb(res))return;
+ const customerId=uuid.safeParse(req.params.id);
+ if(!customerId.success)return fail(res,400,"VALIDATION_ERROR","Invalid customer ID.");
+ const body={...(req.body||{}),idempotency_key:(req.body&&req.body.idempotency_key)||req.get("Idempotency-Key")};
+ const parsed=customerPaymentSchema.safeParse(body);
+ if(!parsed.success)return fail(res,400,"VALIDATION_ERROR","Invalid customer payment.",parsed.error.issues);
+ const request={organization_id:req.user.orgId,customer_id:customerId.data,created_by:req.user.sub,...parsed.data};
+ try{
+  const result=await runTx(async function(client){const saved=await recordCustomerPayment(client,request);if(!saved.idempotent)await audit(client,req,"create","customer_payment",saved.payment.id,null,saved.payment);return saved;});
+  return ok(res,result,result.idempotent?200:201);
+ }catch(e){
+  if(e.code==="CUSTOMER_NOT_FOUND"||e.code==="INVOICE_NOT_FOUND")return fail(res,404,e.code,e.message);
+  if(e.code==="OVERPAYMENT"||e.code==="IDEMPOTENCY_CONFLICT")return fail(res,409,e.code,e.message,e.details);
+  if(e.code==="23505"){
+   const prior=await pool.query("select * from customer_payments where organization_id=$1 and idempotency_key=$2",[request.organization_id,request.idempotency_key]);
+   if(prior.rowCount){if(!sameCustomerPaymentRequest(prior.rows[0],request))return fail(res,409,"IDEMPOTENCY_CONFLICT","Idempotency key was already used for a different payment.");return ok(res,{payment:prior.rows[0],idempotent:true},200);}
+  }
+  console.error(e);return fail(res,500,"CUSTOMER_PAYMENT_FAILED","Unable to record customer payment.");
+ }
+});
+
+app.get("/api/suppliers/:id/ledger",auth,roles("owner"),async function(req,res){
+  if(!requireDb(res))return;
+  const supplierId=uuid.safeParse(req.params.id);
+  if(!supplierId.success)return fail(res,400,"VALIDATION_ERROR","Invalid supplier ID.");
+  const result=await pool.query(
+    "select transaction_date,sort_order,created_at,transaction_id,transaction_type,description,debit,credit,reference_type,reference_id,reference_number,method,reference from ("
+      +"select s.created_at::date transaction_date,0 sort_order,s.created_at,s.id transaction_id,'opening_balance' transaction_type,'Opening balance' description,"
+      +"greatest(s.opening_balance,0) debit,greatest(-s.opening_balance,0) credit,'supplier' reference_type,s.id reference_id,null::text reference_number,null::text method,null::text reference "
+      +"from suppliers s where s.id=$2 and s.organization_id=$1 "
+      +"union all "
+      +"select p.created_at::date,1,p.created_at,p.id,'purchase','Purchase',p.total,0::numeric,'purchase',p.id,p.purchase_number,null::text,null::text "
+      +"from suppliers_purchases p where p.organization_id=$1 and p.supplier_id=$2 "
+      +"union all "
+      +"select p.created_at::date,2,p.created_at,p.id,'supplier_payment','Payment recorded with purchase',0::numeric,"
+      +"greatest(p.paid_total-coalesce((select sum(sp.amount) from supplier_payments sp where sp.organization_id=p.organization_id and sp.purchase_id=p.id),0),0),"
+      +"'purchase',p.id,p.purchase_number,null::text,null::text "
+      +"from suppliers_purchases p where p.organization_id=$1 and p.supplier_id=$2 and p.paid_total>"
+      +"coalesce((select sum(sp.amount) from supplier_payments sp where sp.organization_id=p.organization_id and sp.purchase_id=p.id),0) "
+      +"union all "
+      +"select sp.payment_date,3,sp.created_at,sp.id,'supplier_payment','Supplier payment',0::numeric,sp.amount,"
+      +"case when p.id is null then 'supplier_payment' else 'purchase' end,coalesce(p.id,sp.id),coalesce(p.purchase_number,sp.reference),sp.method,sp.reference "
+      +"from supplier_payments sp left join suppliers_purchases p on p.id=sp.purchase_id and p.organization_id=sp.organization_id and p.supplier_id=sp.supplier_id "
+      +"where sp.organization_id=$1 and sp.supplier_id=$2"
+      +") ledger_entries order by transaction_date,sort_order,created_at,transaction_id",
+    [req.user.orgId,req.params.id]
+  );
+  if(!result.rowCount)return fail(res,404,"NOT_FOUND","Supplier not found.");
+  const transactions=calculateLedger(result.rows);
+  const opening=transactions.find(function(transaction){return transaction.transaction_type==="opening_balance";});
+  return ok(res,{
+    supplier_id:req.params.id,
+    opening_balance:unitsToDecimal(decimalToUnits(opening.debit)-decimalToUnits(opening.credit)),
+    payable_balance:transactions[transactions.length-1].running_balance,
+    transactions:transactions
+  });
+});
+
+app.post("/api/suppliers/:id/payments",auth,roles("owner"),async function(req,res){
+  if(!requireDb(res))return;
+  const supplierId=uuid.safeParse(req.params.id);
+  if(!supplierId.success)return fail(res,400,"VALIDATION_ERROR","Invalid supplier ID.");
+  const body={...(req.body||{}),idempotency_key:(req.body&&req.body.idempotency_key)||req.get("Idempotency-Key")};
+  const parsed=supplierPaymentSchema.safeParse(body);
+  if(!parsed.success)return fail(res,400,"VALIDATION_ERROR","Invalid supplier payment.",parsed.error.issues);
+  const request={organization_id:req.user.orgId,supplier_id:supplierId.data,created_by:req.user.sub,...parsed.data};
+  try{
+    const result=await runTx(async function(client){
+      const saved=await recordSupplierPayment(client,request);
+      if(!saved.idempotent)await audit(client,req,"create","supplier_payment",saved.payment.id,null,saved.payment);
+      return saved;
+    });
+    return ok(res,result,result.idempotent?200:201);
+  }catch(e){
+    if(e.code==="SUPPLIER_NOT_FOUND")return fail(res,404,e.code,e.message);
+    if(e.code==="PURCHASE_NOT_FOUND")return fail(res,404,e.code,e.message);
+    if(e.code==="OVERPAYMENT")return fail(res,409,e.code,e.message,e.details);
+    if(e.code==="IDEMPOTENCY_CONFLICT")return fail(res,409,e.code,e.message);
+    if(e.code==="23505"){
+      const previous=await pool.query(
+        "select * from supplier_payments where organization_id=$1 and idempotency_key=$2",
+        [request.organization_id,request.idempotency_key]
+      );
+      if(previous.rowCount){
+        if(!samePaymentRequest(previous.rows[0],request))return fail(res,409,"IDEMPOTENCY_CONFLICT","Idempotency key was already used for a different payment.");
+        return ok(res,{payment:previous.rows[0],idempotent:true},200);
+      }
+    }
+    console.error(e);return fail(res,500,"SUPPLIER_PAYMENT_FAILED","Unable to record supplier payment.");
+  }
+});
+
 app.patch("/api/products/:id",auth,roles("manager","inventory"),async function(req,res){
   if(!requireDb(res)) return;
   const p=productSchema.partial().safeParse(req.body);
@@ -654,74 +812,7 @@ app.post("/api/sales",auth,roles("cashier","manager"),async function(req,res){
   const d=p.data;
   try{
     const result=await runTx(async function(client){
-      if(d.idempotency_key){
-        const existing=await client.query("select * from invoices where organization_id=$1 and idempotency_key=$2",[req.user.orgId,d.idempotency_key]);
-        if(existing.rowCount)return {invoice:existing.rows[0],idempotent:true};
-      }
-      const storeId=await storeFor(client,req.user.orgId,d.store_id);
-      const org=(await client.query("select * from organizations where id=$1",[req.user.orgId])).rows[0];
-      let customer=null;
-      if(d.customer_id){
-        const c=await client.query("select * from customers where id=$1 and organization_id=$2",[d.customer_id,req.user.orgId]);
-        if(!c.rowCount)throw Object.assign(new Error("Customer not found"),{code:"CUSTOMER_NOT_FOUND"});
-        customer=c.rows[0];
-      }
-      let subtotal=0,discount=0,taxTotal=0;
-      const taxSettings=(await client.query("select tax_mode from business_settings where organization_id=$1",[req.user.orgId])).rows[0];
-      const businessTaxMode=String(taxSettings?.tax_mode||"exclusive");
-      const inclusiveTax=businessTaxMode==="inclusive";
-      const lines=[];
-      for(const item of d.items){
-        const pr=await client.query("select p.*,coalesce(tp.rate,0) tax_rate,coalesce(tp.components,'[]'::jsonb) tax_components from products p left join tax_profiles tp on tp.id=p.tax_profile_id where p.id=$1 and p.organization_id=$2 and p.is_active=true",[item.product_id,req.user.orgId]);
-        if(!pr.rowCount)throw Object.assign(new Error("Product not found"),{code:"PRODUCT_NOT_FOUND"});
-        const product=pr.rows[0];
-        const sb=await client.query("select quantity from stock_balances where organization_id=$1 and store_id=$2 and product_id=$3 for update",[req.user.orgId,storeId,product.id]);
-        const stock=sb.rowCount?Number(sb.rows[0].quantity):0;
-        if(product.stock_tracking && stock < Number(item.quantity)){
-          const settings=(await client.query("select negative_stock_allowed from business_settings where organization_id=$1",[req.user.orgId])).rows[0];
-          if(!settings || !settings.negative_stock_allowed)throw Object.assign(new Error("Insufficient stock"),{code:"INSUFFICIENT_STOCK",product:product.name,available:stock,requested:Number(item.quantity)});
-        }
-        const unitPrice=item.unit_price === undefined ? Number(product.selling_price) : Number(item.unit_price);
-        const lineGross=unitPrice*Number(item.quantity);
-        const lineDiscount=Math.min(Number(item.discount_amount),lineGross);
-        const taxable=Math.max(0,lineGross-lineDiscount);
-        const configuredTaxRate=Number(product.tax_rate||0);
-        const effectiveTaxRate=org.gst_enabled?(configuredTaxRate>0?configuredTaxRate:5):0;
-        subtotal+=lineGross; discount+=lineDiscount;
-        lines.push({product:product,quantity:Number(item.quantity),unitPrice:unitPrice,discount:lineDiscount,baseTaxable:taxable,taxable:taxable,taxRate:effectiveTaxRate,inclusiveTax:inclusiveTax,tax:0,total:taxable,stock:stock});
-      }
-      const discountableTotal=lines.reduce(function(sum,line){return sum+line.baseTaxable;},0);
-      const globalDiscount=Math.min(Number(d.discount_total),discountableTotal);
-      discount+=globalDiscount;
-      for(const line of lines){
-        const allocatedDiscount=discountableTotal>0?globalDiscount*(line.baseTaxable/discountableTotal):0;
-        line.discount+=allocatedDiscount;
-        const lineAmount=Math.max(0,line.baseTaxable-allocatedDiscount);
-        line.tax=line.inclusiveTax?(line.taxRate>0?lineAmount*line.taxRate/(100+line.taxRate):0):lineAmount*line.taxRate/100;
-        line.taxable=line.inclusiveTax?Math.max(0,lineAmount-line.tax):lineAmount;
-        line.total=line.inclusiveTax?lineAmount:line.taxable+line.tax;
-        taxTotal+=line.tax;
-        delete line.baseTaxable;
-      }
-      const grand=Math.max(0,inclusiveTax?subtotal-discount:subtotal-discount+taxTotal);
-      const paid=Math.min(Number(d.payment_amount === undefined ? grand : d.payment_amount),grand);
-      const status=paid>=grand ? "paid" : paid>0 ? "partially_paid" : "issued";
-      const invoiceNumber=await nextNumber(client,req.user.orgId,storeId,null,"invoice");
-      const invoice=(await client.query(
-        "insert into invoices(organization_id,store_id,customer_id,invoice_number,status,invoice_type,currency_code,subtotal,discount_total,taxable_total,tax_total,grand_total,paid_total,tax_snapshot,buyer_snapshot,seller_snapshot,created_by,idempotency_key) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) returning *",
-        [req.user.orgId,storeId,customer ? customer.id:null,invoiceNumber,status,org.gst_enabled?"tax_invoice":"invoice",d.currency_code,subtotal,discount,Math.max(0,subtotal-discount),taxTotal,grand,paid,JSON.stringify({country:org.country_code,gst_enabled:Boolean(org.gst_enabled),tax_mode:businessTaxMode,tax_registration_number:org.tax_registration_number||null}),JSON.stringify(customer || {}),JSON.stringify({name:org.name,country_code:org.country_code,currency_code:org.currency_code,gst_enabled:Boolean(org.gst_enabled),tax_registration_number:org.tax_registration_number||null}),req.user.sub,d.idempotency_key || null]
-      )).rows[0];
-      for(const line of lines){
-        const ii=(await client.query("insert into invoice_items(invoice_id,product_id,description,quantity,unit_price,discount_amount,taxable_amount,tax_rate,tax_amount,line_total) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) returning id",[invoice.id,line.product.id,line.product.name,line.quantity,line.unitPrice,line.discount,line.taxable,line.taxRate,line.tax,line.total])).rows[0];
-        if(line.product.stock_tracking){
-          if(sbSafe(line.stock - line.quantity)){}
-          await client.query("insert into stock_balances(organization_id,store_id,product_id,quantity) values($1,$2,$3,$4) on conflict(organization_id,store_id,product_id) do update set quantity=stock_balances.quantity+excluded.quantity,updated_at=now()",[req.user.orgId,storeId,line.product.id,-line.quantity]);
-          await client.query("insert into stock_movements(organization_id,store_id,product_id,movement_type,quantity,unit_cost,reference_type,reference_id,created_by,idempotency_key) values($1,$2,$3,'sale',$4,$5,'invoice',$6,$7,$8)",[req.user.orgId,storeId,line.product.id,-line.quantity,line.product.purchase_price,invoice.id,req.user.sub,d.idempotency_key ? d.idempotency_key+"-"+line.product.id : null]);
-        }
-      }
-      if(paid>0) await client.query("insert into payments(organization_id,invoice_id,method,amount,currency_code,status,reference,created_by) values($1,$2,$3,$4,$5,'paid',$6,$7)",[req.user.orgId,invoice.id,d.payment_method,paid,d.currency_code,d.payment_reference || null,req.user.sub]);
-      await audit(client,req,"create","invoice",invoice.id,null,invoice);
-      return {invoice:invoice,idempotent:false};
+      return executeSaleTransaction(client,req,d,{storeFor,nextNumber,audit,sbSafe});
     });
     return ok(res,result,201);
   }catch(e){
@@ -737,7 +828,7 @@ app.get("/api/invoices",auth,async function(req,res){
   if(!requireDb(res))return;
   // Invoice rows must include the actual payment record; otherwise the UI falls
   // back to "cash" for every invoice even when UPI/card was selected.
-  const invoiceSelect="select i.*,coalesce(c.name,'Walk-in customer') customer_name,coalesce((select p.method from payments p where p.invoice_id=i.id order by p.created_at asc limit 1),'cash') payment_method,coalesce((select sum(p.amount) from payments p where p.invoice_id=i.id),i.paid_total,0) payment_amount from invoices i left join customers c on c.id=i.customer_id";
+  const invoiceSelect="select i.*,coalesce(c.name,'Walk-in customer') customer_name,coalesce((select method from (select p.method,p.created_at from payments p where p.invoice_id=i.id union all select cp.method,cp.created_at from customer_payments cp where cp.invoice_id=i.id) methods order by created_at asc limit 1),'cash') payment_method,greatest(i.paid_total,coalesce((select sum(invoice_payments.amount) from (select p.amount from payments p where p.invoice_id=i.id union all select cp.amount from customer_payments cp where cp.invoice_id=i.id) invoice_payments),0)) payment_amount from invoices i left join customers c on c.id=i.customer_id";
   const r=req.user.role==="owner"
     ? await pool.query(invoiceSelect+" where i.organization_id=$1 order by i.created_at desc limit 200",[req.user.orgId])
     : await pool.query(invoiceSelect+" where i.organization_id=$1 and i.created_by=$2 order by i.created_at desc limit 200",[req.user.orgId,req.user.sub]);
@@ -753,7 +844,7 @@ app.get("/api/invoices/:id",auth,async function(req,res){
   if(!h.rowCount)return fail(res,404,"NOT_FOUND","Invoice not found.");
   const invoice=h.rows[0];
   const items=await pool.query("select ii.*,p.name product_name,p.sku,p.barcode,coalesce((select sum(ri.quantity) from return_items ri join returns r on r.id=ri.return_id where ri.invoice_item_id=ii.id and r.status='completed'),0) returned_quantity from invoice_items ii left join products p on p.id=ii.product_id where ii.invoice_id=$1 order by ii.id",[invoice.id]);
-  const payments=await pool.query("select * from payments where invoice_id=$1 order by created_at",[invoice.id]);
+  const payments=await pool.query("select id,invoice_id,method,amount,status,reference,metadata,created_by,created_at from payments where invoice_id=$1 union all select id,invoice_id,method,amount,'paid' status,reference,'{}'::jsonb metadata,created_by,created_at from customer_payments where invoice_id=$1 order by created_at",[invoice.id]);
   return ok(res,{invoice:invoice,items:items.rows,payments:payments.rows});
 });
 
@@ -764,6 +855,10 @@ app.post("/api/purchases",auth,roles("owner"),async function(req,res){
   try{
     const result=await runTx(async function(client){
       if(d.idempotency_key){const old=await client.query("select * from suppliers_purchases where organization_id=$1 and idempotency_key=$2",[req.user.orgId,d.idempotency_key]);if(old.rowCount)return {purchase:old.rows[0],idempotent:true};}
+      if(d.supplier_id){
+        const supplier=await client.query("select id from suppliers where id=$1 and organization_id=$2 for update",[d.supplier_id,req.user.orgId]);
+        if(!supplier.rowCount)throw Object.assign(new Error("Supplier not found"),{code:"SUPPLIER_NOT_FOUND"});
+      }
       const storeId=await storeFor(client,req.user.orgId,d.store_id);
       let subtotal=0,taxTotal=0;const lines=[];
       for(const item of d.items){
@@ -772,8 +867,14 @@ app.post("/api/purchases",auth,roles("owner"),async function(req,res){
         const lineBase=Number(item.quantity)*Number(item.unit_cost), tax=lineBase*Number(item.tax_rate)/100;
         subtotal+=lineBase;taxTotal+=tax;lines.push({product:pr.rows[0],quantity:Number(item.quantity),unitCost:Number(item.unit_cost),tax:tax,total:lineBase+tax});
       }
-      const total=subtotal+taxTotal, paid=Math.min(Number(d.payment_amount || 0),total), number=await nextNumber(client,req.user.orgId,storeId,"PUR","purchase");
+      const total=subtotal+taxTotal, paid=Number(d.payment_amount || 0);if(decimalToUnits(paid.toFixed(4))>decimalToUnits(total.toFixed(4)))throw Object.assign(new Error("Initial payment exceeds purchase total"),{code:"PURCHASE_PAYMENT_EXCEEDS_TOTAL"});const number=await nextNumber(client,req.user.orgId,storeId,"PUR","purchase");
       const purchase=(await client.query("insert into suppliers_purchases(organization_id,store_id,supplier_id,purchase_number,status,currency_code,subtotal,tax_total,total,paid_total,created_by,idempotency_key) values($1,$2,$3,$4,'received',$5,$6,$7,$8,$9,$10,$11) returning *",[req.user.orgId,storeId,d.supplier_id || null,number,d.currency_code,subtotal,taxTotal,total,paid,req.user.sub,d.idempotency_key || null])).rows[0];
+      if(d.supplier_id&&decimalToUnits(purchase.paid_total)>0n){
+        await client.query(
+          "insert into supplier_payments(organization_id,supplier_id,purchase_id,amount,payment_date,method,idempotency_key,created_by) values($1,$2,$3,$4,current_date,$5,$6,$7)",
+          [req.user.orgId,d.supplier_id,purchase.id,purchase.paid_total,d.payment_method,crypto.randomUUID(),req.user.sub]
+        );
+      }
       for(const line of lines){
         await client.query("insert into purchase_items(purchase_id,product_id,quantity,unit_cost,tax_amount,line_total) values($1,$2,$3,$4,$5,$6)",[purchase.id,line.product.id,line.quantity,line.unitCost,line.tax,line.total]);
         await client.query("insert into stock_balances(organization_id,store_id,product_id,quantity) values($1,$2,$3,$4) on conflict(organization_id,store_id,product_id) do update set quantity=stock_balances.quantity+excluded.quantity,updated_at=now()",[req.user.orgId,storeId,line.product.id,line.quantity]);
@@ -784,7 +885,7 @@ app.post("/api/purchases",auth,roles("owner"),async function(req,res){
       return {purchase:purchase,idempotent:false};
     });
     return ok(res,result,201);
-  }catch(e){if(e.code==="PRODUCT_NOT_FOUND")return fail(res,404,e.code,e.message);console.error(e);return fail(res,500,"PURCHASE_FAILED","Unable to receive purchase.");}
+  }catch(e){if(e.code==="PRODUCT_NOT_FOUND")return fail(res,404,e.code,e.message);if(e.code==="SUPPLIER_NOT_FOUND")return fail(res,404,e.code,e.message);if(e.code==="PURCHASE_PAYMENT_EXCEEDS_TOTAL")return fail(res,400,"PAYMENT_EXCEEDS_PURCHASE_TOTAL","Initial payment cannot exceed the purchase total.");console.error(e);return fail(res,500,"PURCHASE_FAILED","Unable to receive purchase.");}
 });
 
 app.get("/api/purchases",auth,roles("owner"),async function(req,res){
@@ -901,10 +1002,31 @@ app.get("/api/settings",auth,roles("owner"),async function(req,res){
   if(!requireDb(res))return;
   try{await ensureGstColumn();}catch(e){return fail(res,500,"SETTINGS_MIGRATION_FAILED","Unable to prepare business settings.");}
   const [o,b]=await Promise.all([
-    pool.query("select id,name,legal_name,country_code,currency_code,timezone,locale,tax_registration_number,tax_registration_type,gst_enabled,address from organizations where id=$1",[req.user.orgId]),
+    pool.query("select id,name,legal_name,country_code,currency_code,timezone,locale,tax_registration_number,tax_registration_type,gst_enabled,address,business_mode from organizations where id=$1",[req.user.orgId]),
     pool.query("select * from business_settings where organization_id=$1",[req.user.orgId])
   ]);
-  return ok(res,{organization:o.rows[0],business:b.rows[0]});
+  return ok(res,{organization:{...o.rows[0],business_mode:normalizeBusinessMode(o.rows[0]?.business_mode)},business:b.rows[0]});
+});
+app.patch("/api/business-mode",auth,async function(req,res){
+  if(!requireDb(res))return;
+  if(!canChangeBusinessMode(req.user))return fail(res,403,"FORBIDDEN","Only the organization owner can change business mode.");
+  if(!validateBusinessModePayload(req.body))return fail(res,400,"VALIDATION_ERROR","Business mode must be either retail or restaurant.");
+  try{
+    const businessMode=await updateOrganizationBusinessMode({
+      pool,
+      orgId:req.user.orgId,
+      userId:req.user.sub,
+      businessMode:req.body.business_mode,
+      ipAddress:req.ip,
+      userAgent:req.get("user-agent")||null
+    });
+    return ok(res,{business_mode:businessMode});
+  }catch(e){
+    if(e.code==="ORGANIZATION_NOT_FOUND")return fail(res,404,"NOT_FOUND","Organization not found.");
+    if(e.code==="RESTAURANT_ORDERS_ACTIVE")return fail(res,409,e.code,e.message,e.details);
+    console.error("Business mode update failed",e);
+    return fail(res,500,"BUSINESS_MODE_UPDATE_FAILED","Unable to update business mode.");
+  }
 });
 app.patch("/api/settings",auth,roles("owner"),async function(req,res){
   if(!requireDb(res))return;
@@ -982,6 +1104,39 @@ app.patch("/api/users/:id/role",auth,roles("owner"),async function(req,res){
     await audit(pool,req,"update","user_role",req.params.id,null,{role:p.data.role});
     return ok(res,q.rows[0]);
   }catch(e){return fail(res,500,"ROLE_UPDATE_FAILED","Unable to update role.");}
+});
+
+app.patch("/api/users/:id/permissions",auth,roles("owner"),async function(req,res){
+  if(!requireDb(res))return;
+  const parsed=z.object({
+    permissions:z.array(z.string()).max(RESTAURANT_STAFF_PERMISSIONS.length)
+  }).safeParse(req.body);
+  if(!parsed.success||!validateRestaurantStaffPermissions(parsed.data?.permissions)) {
+    return fail(res,400,"VALIDATION_ERROR","Choose valid, non-duplicate Restaurant permissions.");
+  }
+  if(req.params.id===req.user.sub) {
+    return fail(res,400,"SELF_PERMISSION_CHANGE_BLOCKED","You cannot change your own staff permissions.");
+  }
+  try {
+    await ensureTeamPermissionsColumn();
+    const result=await runTx(async function(client){
+      return updateRestaurantStaffPermissions({
+        client,
+        orgId:req.user.orgId,
+        targetUserId:req.params.id,
+        permissions:parsed.data.permissions,
+        writeAudit:(before,after)=>audit(client,req,"update","team_user_permissions",req.params.id,before,after)
+      });
+    });
+    return ok(res,result);
+  } catch(error) {
+    if(error.code==="ORGANIZATION_NOT_FOUND")return fail(res,404,error.code,error.message);
+    if(error.code==="RESTAURANT_MODE_REQUIRED")return fail(res,403,error.code,error.message);
+    if(error.code==="NOT_FOUND")return fail(res,404,error.code,error.message);
+    if(error.code==="OWNER_PERMISSIONS_IMMUTABLE")return fail(res,400,error.code,error.message);
+    console.error(error);
+    return fail(res,500,"PERMISSIONS_UPDATE_FAILED","Unable to update staff permissions.");
+  }
 });
 
 app.post("/api/imports/preview",auth,roles("owner","admin","manager"),async function(req,res){
